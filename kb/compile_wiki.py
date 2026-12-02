@@ -86,8 +86,30 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {key}: {value}" for key, value in TOPICS.items())
+    prompt = (f"Page: {page['title']} / {page['slug']} / {page.get('section', '')}\n\n"
+              f"Markdown (first ~6000 chars):\n{page.get('markdown', '')[:6000]}\n\n"
+              f"Choose topics only from this list:\n{topic_list}\n\nReturn the requested JSON.")
+    try:
+        raw = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1200)
+        data = llm.parse_json(raw, default={})
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    topics = data.get("topics", [])
+    if not isinstance(topics, list):
+        topics = []
+    topics = list(dict.fromkeys(t for t in topics if isinstance(t, str) and t in TOPICS))
+    if not topics:
+        topics = ["examples" if "example" in page.get("slug", "").lower() else "getting-started"]
+    facts = data.get("facts", [])
+    if not isinstance(facts, list):
+        facts = []
+    facts = [f.strip() for f in facts if isinstance(f, str) and f.strip()][:10]
+    summary = data.get("summary", "")
+    summary = summary.strip() if isinstance(summary, str) else ""
+    return {"summary": summary[:300], "topics": topics[:3], "facts": facts}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
@@ -115,8 +137,20 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    sets = {p["slug"]: shingles(p.get("markdown", "")) for p in pages}
+    sections = {p["slug"]: p.get("section", "") for p in pages}
+    duplicates: dict[str, str] = {}
+    slugs = sorted(sets)
+    for i, first in enumerate(slugs):
+        if first in duplicates or not sets[first]:
+            continue
+        for second in slugs[i + 1:]:
+            if second in duplicates or sections[first] == sections[second] or not sets[second]:
+                continue
+            union = sets[first] | sets[second]
+            if union and len(sets[first] & sets[second]) / len(union) >= threshold:
+                duplicates[second] = first
+    return duplicates
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +161,18 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    lines = [f"[{slug}] {fact}" for slug, fact in member_facts]
+    lines.extend(f"[{slug}] {fact}" for slug, fact in related_facts)
+    lines.extend(f"Duplicate page: [{dup}] is near-duplicate of [{canonical}]."
+                 for dup, canonical in duplicates)
+    prompt = (f"Topic: {topic}\n\nFacts from member pages and related pages:\n"
+              + ("\n".join(lines) if lines else "(No facts available.)")
+              + "\n\nWrite the compiled article and identify any conflicts between sources.")
+    try:
+        result = llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=3000)
+    except Exception:
+        result = ""
+    return result.strip()
 
 
 def build(limit: int | None = None) -> dict:

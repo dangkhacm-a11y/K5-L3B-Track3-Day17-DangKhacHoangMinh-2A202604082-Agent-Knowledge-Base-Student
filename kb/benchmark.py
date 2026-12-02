@@ -36,15 +36,16 @@ def _systems() -> dict:
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    return len(set(pages) & set(gold)) / len(set(gold))
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +65,24 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q.get("type") == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Answer correctly abstains because the documentation does not cover this."}
+    prompt = (f"Question: {q.get('question', '')}\n\nReference answer: {q.get('expected', '')}"
+              f"\n\nSystem answer: {answer}\n\nGrade the system answer using the rubric.")
+    try:
+        raw = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=250)
+        data = llm.parse_json(raw, default={})
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    try:
+        score = float(data.get("score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda allowed: abs(allowed - score))
+    reason = data.get("reason", "")
+    return {"score": score, "reason": str(reason) if reason is not None else ""}
 
 
 # --------------------------------------------------------------------------- run
@@ -103,12 +120,19 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        # Failed rows stay in the append-only log for diagnosis, but must not block a retry.
+        # Older Windows runs may have written console-codepage bytes. Replacement decoding
+        # keeps the valid JSON fields readable while new output is always UTF-8 below.
+        prior_rows = RESULTS.read_bytes().decode("utf-8", errors="replace").splitlines()
+        done = {(r["system"], r["id"]) for r in map(json.loads, prior_rows)
+                if not r.get("error")}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
-    with RESULTS.open("a") as f:
+    with RESULTS.open("a", encoding="utf-8") as f:
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            # ASCII escaping keeps JSONL writes safe under Windows consoles/code pages;
+            # json.loads restores the original Unicode answer when reports are rebuilt.
+            f.write(json.dumps(row, ensure_ascii=True) + "\n")
             f.flush()
             print(f"  [{i}/{len(jobs)}] {row['system']:11s} {row['id']} score={row['score']} "
                   f"recall={row['recall']} {row['latency_s']}s" + (f"  ERROR {row['error']}" if row["error"] else ""))
@@ -148,7 +172,7 @@ def _price_line(rows) -> str:
 def report() -> str:
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
-    rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
+    rows = [json.loads(line) for line in RESULTS.read_bytes().decode("utf-8", errors="replace").splitlines()]
     latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
     by_sys = defaultdict(list)
     for r in latest.values():
@@ -189,7 +213,7 @@ def report() -> str:
               "indexing cost is priced when the index is built. "
               "Latency = max(wall time, recorded LLM time): cache hits replay the original call latency."]
     text = "\n".join(lines) + "\n"
-    REPORT.write_text(text)
+    REPORT.write_text(text, encoding="utf-8")
     return text
 
 
